@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { WebSocketServer } from "ws";
 import { createServer } from "node:http";
 
@@ -232,6 +232,86 @@ test("单实例锁：崩溃残留（死 pid）可被接管", () => {
     assert.equal(lock.ok, true, "死 pid 的残留锁应被接管");
     const written = JSON.parse(readFileSync(file, "utf8"));
     assert.equal(written.pid, process.pid);
+    lock.release();
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("单实例锁：pid 被别的程序复用时不误判为在运行（真实故障场景）", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "novoard-agent-lock-reuse-"));
+  try {
+    const file = join(stateDir, "agent-agent-a.lock");
+    // agent 崩溃后残留的锁；这个 pid 随后被别的程序复用，kill(pid,0) 仍然成功
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 4242, agentId: "agent-a", image: "novoard-agent.exe", startedAt: new Date().toISOString() }),
+    );
+
+    const lock = acquireInstanceLock({
+      stateDir,
+      agentId: "agent-a",
+      log: { error() {}, info() {} },
+      probe: { isAlive: () => true, imageName: () => "chrome.exe" },
+    });
+    assert.equal(lock.ok, true, "pid 上跑的不是本 agent，残留锁应被接管");
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).pid, process.pid);
+    lock.release();
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("单实例锁：pid 上确实是同一个 agent 时仍然拦住", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "novoard-agent-lock-same-"));
+  try {
+    const file = join(stateDir, "agent-agent-a.lock");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 4242, agentId: "agent-a", image: "novoard-agent.exe", startedAt: new Date().toISOString() }),
+    );
+
+    const lock = acquireInstanceLock({
+      stateDir,
+      agentId: "agent-a",
+      log: { error() {}, info() {} },
+      probe: { isAlive: () => true, imageName: () => "novoard-agent.exe" },
+    });
+    assert.equal(lock.ok, false, "同名进程仍在运行，必须拦住");
+    assert.match(lock.reason, /已有实例在运行/);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("单实例锁：进程身份探测不可用时保守拦住，不双开", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "novoard-agent-lock-noprobe-"));
+  try {
+    const file = join(stateDir, "agent-agent-a.lock");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 4242, agentId: "agent-a", image: "novoard-agent.exe", startedAt: new Date().toISOString() }),
+    );
+
+    const lock = acquireInstanceLock({
+      stateDir,
+      agentId: "agent-a",
+      log: { error() {}, info() {} },
+      probe: { isAlive: () => true, imageName: () => undefined },
+    });
+    assert.equal(lock.ok, false, "探测不了身份时宁拦勿放");
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("单实例锁：写锁时记下进程映像名，供后续身份比对", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "novoard-agent-lock-image-"));
+  try {
+    const lock = acquireInstanceLock({ stateDir, agentId: "agent-a", log: { error() {}, info() {} } });
+    assert.equal(lock.ok, true);
+    const written = JSON.parse(readFileSync(lock.file, "utf8"));
+    assert.equal(written.image, basename(process.execPath).toLowerCase());
     lock.release();
   } finally {
     rmSync(stateDir, { recursive: true, force: true });

@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "novoard-agent-desktop"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "chrono",
  "log",

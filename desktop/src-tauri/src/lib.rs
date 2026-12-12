@@ -38,6 +38,9 @@ struct Supervisor {
     open_on_ready: AtomicBool,
     /// 最近一次 ui-ready 事件。WebView 挂载晚于 sidecar 就绪时，靠它补发，避免永久卡在启动中。
     last_ready: Mutex<Option<HostEvent>>,
+    /// 最近一次宿主状态（文案 + 是否错误）。WebView 挂载晚于失败事件时靠它补发，
+    /// 否则界面会一直停在初始的"正在启动本机 Agent…"，用户看不到失败原因。
+    last_status: Mutex<Option<HostStatus>>,
     /// sidecar 最近一次 activity 事件：执行中与审批挂起的任务数、进行中的对话轮次。
     /// 更新安装据此等待空闲（ADR-0018 / ADR-0022）。
     tasks_running: AtomicUsize,
@@ -69,6 +72,7 @@ impl Supervisor {
             restart_attempts: AtomicUsize::new(0),
             open_on_ready: AtomicBool::new(open_on_ready),
             last_ready: Mutex::new(None),
+            last_status: Mutex::new(None),
             tasks_running: AtomicUsize::new(0),
             tasks_pending_approval: AtomicUsize::new(0),
             chat_turns: AtomicUsize::new(0),
@@ -117,6 +121,13 @@ struct HostEvent {
     reason: Option<String>,
 }
 
+/// 宿主状态：给 WebView 的启动/失败文案。缓存一份，晚挂载的界面才能补到。
+#[derive(Debug, Clone, Serialize)]
+struct HostStatus {
+    message: String,
+    error: bool,
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     let start_hidden = std::env::args().any(|arg| arg == "--autostart");
@@ -154,6 +165,7 @@ pub fn run() {
             read_logs,
             restart_agent,
             agent_endpoint,
+            agent_status,
             autostart_enabled,
             set_autostart,
             open_log_dir,
@@ -416,7 +428,21 @@ async fn handle_terminated(app: AppHandle, state: Arc<Supervisor>, code: Option<
         return;
     }
     if state.fatal.load(Ordering::SeqCst) {
-        set_host_status(&app, "Agent 服务已停止，请检查配置后重新启动应用。", true);
+        // 致命原因在 "fatal" 事件里已经写进 last_status；这里别用通用文案盖掉它，
+        // 否则用户只看到"请检查配置"，看不到到底是配置、端口还是实例冲突。
+        let detail = state
+            .last_status
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|status| status.error)
+            .map(|status| status.message);
+        let message = match detail {
+            Some(detail) => format!("Agent 服务已停止：{detail}"),
+            None => "Agent 服务已停止，请检查配置后重新启动应用。".to_string(),
+        };
+        set_host_status(&app, &message, true);
+        show_main_window(&app);
         return;
     }
 
@@ -594,6 +620,15 @@ fn set_host_status(app: &AppHandle, message: &str, is_error: bool) {
         log::error!("{message}");
     } else {
         log::info!("{message}");
+    }
+    // 缓存一份：WebView 可能晚于这条状态挂载，只发事件会永久停在初始文案上。
+    if let Some(state) = app.try_state::<Arc<Supervisor>>() {
+        if let Ok(mut slot) = state.last_status.lock() {
+            *slot = Some(HostStatus {
+                message: message.to_string(),
+                error: is_error,
+            });
+        }
     }
     let _ = app.emit(
         "agent-status",
@@ -835,6 +870,13 @@ fn restart_agent(app: AppHandle, state: tauri::State<'_, Arc<Supervisor>>) -> Re
 #[tauri::command]
 fn agent_endpoint(state: tauri::State<'_, Arc<Supervisor>>) -> Option<HostEvent> {
     state.last_ready.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// 与 agent_endpoint 同理：失败状态也可能早于 WebView 挂载，前端挂载后补取，
+/// 否则用户只会看到「正在启动本机 Agent…」，无从判断是卡住还是失败。
+#[tauri::command]
+fn agent_status(state: tauri::State<'_, Arc<Supervisor>>) -> Option<HostStatus> {
+    state.last_status.lock().ok().and_then(|slot| slot.clone())
 }
 
 #[tauri::command]

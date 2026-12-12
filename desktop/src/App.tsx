@@ -65,6 +65,8 @@ export function App() {
     void listen<{ message: string; error: boolean }>("agent-status", (event) => {
       setToast(event.payload.message);
       setNoticeError(event.payload.error);
+      // 启动失败时必须把原因落到占位文案上：只弹 toast 会让界面一直停在「正在启动…」。
+      setNotice(event.payload.message);
     }).then((stop) => unlisten.push(stop));
     void listen<{ view: string }>("client-nav", (event) => {
       const view = LEGACY_VIEW[event.payload.view] ?? event.payload.view;
@@ -80,6 +82,16 @@ export function App() {
       })
       .catch(() => {
         // 非 Tauri 环境（浏览器直开控制台）没有该命令，忽略。
+      });
+    // 失败状态同样可能早于挂载：补取一次，否则用户看不到启动失败的原因。
+    void invoke<{ message: string; error: boolean } | null>("agent_status")
+      .then((cached) => {
+        if (!cached) return;
+        setNotice((current) => (current === "正在启动本机 Agent…" ? cached.message : current));
+        setNoticeError(cached.error);
+      })
+      .catch(() => {
+        // 非 Tauri 环境没有该命令，忽略。
       });
     return () => unlisten.forEach((stop) => stop());
   }, []);
@@ -125,8 +137,26 @@ export function App() {
 
   if (!base) {
     return (
-      <main className="grid h-full place-items-center">
-        <p className={`text-sm ${noticeError ? "text-bad" : "text-muted"}`}>{notice}</p>
+      <main className="grid h-full place-items-center px-8">
+        <div className="flex max-w-xl flex-col items-center gap-4 text-center">
+          <p className={`text-sm leading-6 ${noticeError ? "text-bad" : "text-muted"}`}>{notice}</p>
+          {noticeError ? (
+            <button
+              type="button"
+              className="rounded-lg bg-panel px-3 py-1.5 text-[13px] text-ink hover:bg-panel-hi"
+              onClick={() => {
+                setNoticeError(false);
+                setNotice("正在重启本机 Agent…");
+                void invoke("restart_agent").catch(() => {
+                  setNoticeError(true);
+                  setNotice("重启失败，请退出托盘里的 Novoard Agent 后重新打开。");
+                });
+              }}
+            >
+              重试
+            </button>
+          ) : null}
+        </div>
       </main>
     );
   }
